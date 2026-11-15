@@ -55,6 +55,9 @@ const [editingDebtId, setEditingDebtId] = useState<number | null>(null);
 const [showDuplicateWarning, setShowDuplicateWarning] = useState(false);
 const formRef = useRef<HTMLFormElement>(null);
 const duplicateConfirmedRef = useRef(false);
+const duplicateWarningRef = useRef<HTMLDivElement>(null);
+const createSettledWarningRef = useRef<HTMLDivElement>(null);
+const deleteWarningRef = useRef<HTMLDivElement>(null);
 
 const loadDebts = useCallback(() => {
   setLoading(true);
@@ -180,18 +183,72 @@ useEffect(() => {
 }, []);
 
 useEffect(() => {
-  if (!showForm) {
-    return;
-  }
+  if (
+    !showForm &&
+    !showDuplicateWarning &&
+    !showCreateSettledWarning &&
+    !showDeleteWarning
+  ) return;
+
+  const activeDialog = showCreateSettledWarning
+    ? createSettledWarningRef.current
+    : showDuplicateWarning
+      ? duplicateWarningRef.current
+      : showDeleteWarning
+        ? deleteWarningRef.current
+        : formRef.current;
+
+  if (!activeDialog) return;
+
+  const focusableElements = activeDialog.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex="0"]'
+  );
+
+  const firstElement = focusableElements[0];
+  const lastElement = focusableElements[focusableElements.length - 1];
+
+  requestAnimationFrame(() => {
+    firstElement?.focus();
+  });
 
   function handleKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !saving) {
+      if (event.key === "Escape" && !saving && deletingDebtId === null) {
+      if (showCreateSettledWarning) {
+        setShowCreateSettledWarning(false);
+        createSettledConfirmedRef.current = false;
+        return;
+      }
+
+      if (showDuplicateWarning) {
+        setShowDuplicateWarning(false);
+        duplicateConfirmedRef.current = false;
+        return;
+      }
+
       setShowForm(false);
       setEditingDebtId(null);
       setPerson("");
       setAmount("");
       setPaid("");
       setFormMessage(null);
+    }
+
+    if (event.key === "Tab") {
+      const focusIsOutside = !activeDialog?.contains(document.activeElement);
+
+      if (focusIsOutside) {
+        event.preventDefault();
+        (event.shiftKey ? lastElement : firstElement)?.focus();
+        return;
+      }
+
+      if (event.shiftKey && document.activeElement === firstElement) {
+        event.preventDefault();
+        lastElement?.focus();
+      } else if (!event.shiftKey && document.activeElement === lastElement) {
+        event.preventDefault();
+        firstElement?.focus();
+      }
     }
   }
 
@@ -200,7 +257,14 @@ useEffect(() => {
   return () => {
     window.removeEventListener("keydown", handleKeyDown);
   };
-}, [showForm, saving]);
+}, [
+  showForm,
+  saving,
+  deletingDebtId,
+  showDuplicateWarning,
+  showCreateSettledWarning,
+  showDeleteWarning,
+]);
 
 const theme = useSyncExternalStore(
   subscribeToTheme,
@@ -400,6 +464,11 @@ const paidPercentage =
             debts.map((debt) => {
               const debtPercentage =
                 debt.amount > 0 ? (debt.paid / debt.amount) * 100 : 0;
+
+              const displayedPercentage =
+                debtPercentage > 0 && debtPercentage < 1
+                  ? "~1"
+                  : debtPercentage.toFixed(2);
                 
               const remaining = debt.amount - debt.paid;
               const isSettled = remaining === 0;
@@ -459,7 +528,7 @@ const paidPercentage =
                         Avance
                       </p>
                       <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                        {debtPercentage.toFixed(2)}%
+                        {displayedPercentage}%
                       </p>
                     </div>
                   </div>
@@ -470,7 +539,7 @@ const paidPercentage =
                         Progreso de pago
                       </p>
                       <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                        {debtPercentage.toFixed(2)}%
+                        {displayedPercentage}%
                       </p>
                     </div>
 
@@ -528,15 +597,39 @@ const paidPercentage =
 
             const amountValue = Number(amount);
             const paidValue = Number(paid);
+            const hasValidDecimals = (value: string) =>
+              /^\d+(\.\d{1,2})?$/.test(value.trim());
 
             if (
               !Number.isFinite(amountValue) ||
-              !Number.isFinite(paidValue) ||
-              amountValue <= 0 ||
-              paidValue < 0 ||
-              paidValue > amountValue
+              !Number.isFinite(paidValue)
             ) {
-              setFormMessage("Verifica los montos ingresados.");
+              setFormMessage("Ingresa cantidades numéricas válidas.");
+              return;
+            }
+
+            if (amountValue <= 0) {
+              setFormMessage("El monto total debe ser mayor que cero.");
+              return;
+            }
+
+            if (paidValue < 0) {
+              setFormMessage("El monto pagado no puede ser negativo.");
+              return;
+            }
+
+            if (paidValue > amountValue) {
+              setFormMessage("El monto pagado no puede superar el monto total.");
+              return;
+            }
+
+            if (!hasValidDecimals(amount)) {
+              setFormMessage("El monto total no puede tener más de dos decimales.");
+              return;
+            }
+
+            if (!hasValidDecimals(paid)) {
+              setFormMessage("El monto pagado no puede tener más de dos decimales.");
               return;
             }
 
@@ -555,8 +648,6 @@ const paidPercentage =
               return;
             }
 
-            duplicateConfirmedRef.current = false;
-
             if (
               editingDebtId === null &&
               paidValue === amountValue &&
@@ -565,8 +656,6 @@ const paidPercentage =
               setShowCreateSettledWarning(true);
               return;
             }
-
-            createSettledConfirmedRef.current = false;
 
             setSaving(true);
             setFormMessage(null);
@@ -592,10 +681,20 @@ const paidPercentage =
               });
 
               if (!response.ok) {
-                throw new Error("No se pudo guardar la deuda");
+                const errorData = await response.json();
+
+                const errorMessage =
+                  typeof errorData.detail === "string"
+                    ? errorData.detail
+                    : "No se pudo guardar la deuda. Verifica los datos ingresados.";
+
+                throw new Error(errorMessage);
               }
 
               const savedDebt: Debt = await response.json();
+
+              duplicateConfirmedRef.current = false;
+              createSettledConfirmedRef.current = false;
 
               if (editingDebtId !== null) {
                 setDebts((currentDebts) =>
@@ -634,7 +733,12 @@ const paidPercentage =
               setEditingDebtId(null);
             } catch (error) {
               console.error("Error al guardar la deuda:", error);
-              setFormMessage("No se pudo guardar la deuda. Intenta nuevamente.");
+
+              setFormMessage(
+                error instanceof Error
+                  ? error.message
+                  : "No se pudo guardar la deuda. Intenta nuevamente."
+              );
             } finally {
               setSaving(false);
             }
@@ -665,9 +769,12 @@ const paidPercentage =
           </div>
 
           {formMessage && (
-          <p className="text-sm">
-            {formMessage}
-          </p>
+            <p
+              role="alert"
+              className="rounded-lg bg-red-100 px-3 py-2 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300"
+            >
+              {formMessage}
+            </p>
           )}
 
           <div>
@@ -691,7 +798,7 @@ const paidPercentage =
             <input
               type="number"
               required
-              min="0"
+              min="0.1"
               step="100"
               value={amount}
               onChange={(event) => setAmount(event.target.value)}
@@ -706,7 +813,6 @@ const paidPercentage =
             </label>
             <input
               type="number"
-              required
               min="0"
               step="100"
               value={paid}
@@ -735,6 +841,8 @@ const paidPercentage =
       {showDuplicateWarning && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
           <div
+            ref={duplicateWarningRef}
+            tabIndex={-1}
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="duplicate-title"
@@ -761,6 +869,7 @@ const paidPercentage =
 
             <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
+                autoFocus
                 type="button"
                 onClick={() => {
                   setShowDuplicateWarning(false);
@@ -789,6 +898,8 @@ const paidPercentage =
       {showDeleteWarning && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4">
           <div
+            ref={deleteWarningRef}
+            tabIndex={-1}
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="delete-title"
@@ -812,6 +923,15 @@ const paidPercentage =
               </strong>.
               Esta acción no se puede deshacer.
             </p>
+
+            {deleteMessage && (
+              <p
+                role="alert"
+                className="mt-4 rounded-lg bg-red-100 px-3 py-2 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300"
+              >
+                {deleteMessage}
+              </p>
+            )}
 
             <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <button
@@ -900,6 +1020,8 @@ const paidPercentage =
       {showCreateSettledWarning && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-4">
           <div
+            ref={createSettledWarningRef}
+            tabIndex={-1}
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="create-settled-title"
